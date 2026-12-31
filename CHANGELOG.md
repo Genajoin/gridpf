@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are cut from Conventional Commits via `cz bump`; the git tag is the
 authoritative version (`setuptools_scm`).
 
+## Unreleased
+
+### Feat
+
+- `PFOptions.linear_solver="lu"` (#12): Newton-Raphson on a fixed Jacobian
+  pattern. The pattern, the elimination order and the fill are computed once per
+  network and set of PV / PQ buses; an iteration fills in the values and runs a
+  numeric LU, both in numba kernels (the `numba` extra; without it scipy is used
+  with a warning). A system it cannot solve accurately, such as an island without
+  a slack bus, is solved by scipy as before. The default `"scipy"` is unchanged
+  bit for bit; with `"lu"` the voltages agree within rounding.
+
 ## v0.6.1 (2026-10-17)
 
 ### Fix

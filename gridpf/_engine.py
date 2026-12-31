@@ -267,6 +267,7 @@ def _run_nr(
             net=cls.net,
             voltage_dependent_load=use_load,
             step_limits=_step_limits(options),
+            linear_solver=options.linear_solver,
             q_ctrl=q_ctrl,
         )
     )
@@ -522,6 +523,7 @@ def _soft_fallback(
         net=net_orig,
         voltage_dependent_load=use_load,
         step_limits=_step_limits(options),
+        linear_solver=options.linear_solver,
     )
     if nr_fb.converged:
         state.absorb(nr_fb)
@@ -574,6 +576,7 @@ def _dc_fallback(
         net=cls.net,
         voltage_dependent_load=use_load,
         step_limits=_step_limits(options),
+        linear_solver=options.linear_solver,
     )
     if nr_dc.converged:
         state.absorb(nr_dc)

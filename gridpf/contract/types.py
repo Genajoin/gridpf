@@ -34,6 +34,7 @@ SLACK: int = 2
 Method = Literal["gs+nr", "nr", "gs"]
 QLimMode = Literal["outer", "inner"]
 GSMode = Literal["classic", "ordered"]
+LinearSolver = Literal["scipy", "lu"]
 
 
 @dataclass
@@ -265,6 +266,12 @@ class PFOptions:
         init_v_max_mismatch: with a warm start ``init_v``, fall back to the
             flat start when the residual at ``init_v`` exceeds this value
             (p.u.). ``None`` — off.
+        linear_solver: linear systems of Newton-Raphson. ``"scipy"`` (default)
+            — ``scipy.sparse.linalg.spsolve``. ``"lu"`` — own sparse LU that
+            analyses a Jacobian pattern once and reuses it (faster, needs the
+            ``numba`` extra; without it scipy is used with a warning). The
+            iterates agree within rounding, not bit for bit; a system it cannot
+            solve accurately goes to scipy (:mod:`gridpf.algebra.newton_system`).
 
         All ``step_*`` limits default to ``None`` (bit-for-bit with the
         unlimited step); see :mod:`gridpf.solvers.step_limits`.
@@ -297,6 +304,7 @@ class PFOptions:
     gs_min_x: float = 4e-6
     gs_guard: bool = False
     init_v_max_mismatch: float | None = None
+    linear_solver: LinearSolver = "scipy"
 
 
 @dataclass

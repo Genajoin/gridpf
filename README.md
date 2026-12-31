@@ -30,7 +30,8 @@ move.
 ## Installation
 
 ```bash
-pip install gridpf
+pip install gridpf          # numpy / scipy only
+pip install "gridpf[numba]"  # for PFOptions(linear_solver="lu"): faster Newton iterations
 ```
 
 From source (development):
