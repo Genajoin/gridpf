@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from scipy.sparse import coo_matrix
 
-from gridpf.algebra.ybus import build_ybus
+from gridpf.algebra.ybus import _branch_matrix, build_ybus
 
 
 # --------------------------------------------------------- helpers
@@ -277,3 +278,21 @@ class TestYfYtConsistency:
         ytt = ysf * abs(tap_c) ** 2 + 0.0  # без to-шунта
         np.testing.assert_allclose(i_from[0], yff * v[0] + yft * v[1], rtol=1e-12)
         np.testing.assert_allclose(i_to[0], ytf * v[0] + ytt * v[1], rtol=1e-12)
+
+
+class TestBranchMatrix:
+    def test_layout_matches_scipy(self) -> None:
+        rng = np.random.default_rng(0)
+        for loops in (False, True):
+            f = rng.integers(0, 9, 40)
+            t = f if loops else (f + rng.integers(1, 9, 40)) % 9
+            at_f, at_t = (rng.normal(size=40) + 1j * rng.normal(size=40) for _ in range(2))
+            rows = np.arange(40)
+            ref = coo_matrix(
+                (np.concatenate([at_f, at_t]), (np.tile(rows, 2), np.concatenate([f, t]))),
+                shape=(40, 9),
+            ).tocsr()
+            got = _branch_matrix(f, t, at_f, at_t, 9)
+            np.testing.assert_array_equal(got.indptr, ref.indptr)
+            np.testing.assert_array_equal(got.indices, ref.indices)
+            np.testing.assert_array_equal(got.data, ref.data)

@@ -72,6 +72,31 @@ def series_admittance(net: PFInput) -> np.ndarray:
     return cast("np.ndarray", net.tap_ratio**2 / z)
 
 
+def _branch_matrix(
+    f: np.ndarray, t: np.ndarray, at_f: np.ndarray, at_t: np.ndarray, n_bus: int
+) -> csr_matrix:
+    """``(n_branch × n_bus)`` CSR with ``at_f[k]`` in column ``f[k]``, ``at_t[k]`` in ``t[k]``.
+
+    Every row has exactly two entries, so the CSR arrays are written directly.
+    """
+    n_branch = len(f)
+    shape = (n_branch, n_bus)
+    if np.any(f == t):  # a self-loop has one entry: let scipy sum the two
+        rows = np.arange(n_branch)
+        return coo_matrix(
+            (np.concatenate([at_f, at_t]), (np.tile(rows, 2), np.concatenate([f, t]))),
+            shape=shape,
+            dtype=np.complex128,
+        ).tocsr()
+    swap = f > t  # columns ascend within a row
+    data = np.empty(2 * n_branch, dtype=np.complex128)
+    data[0::2], data[1::2] = np.where(swap, at_t, at_f), np.where(swap, at_f, at_t)
+    indices = np.empty(2 * n_branch, dtype=np.int32)
+    indices[0::2], indices[1::2] = np.minimum(f, t), np.maximum(f, t)
+    indptr = np.arange(0, 2 * n_branch + 1, 2, dtype=np.int32)
+    return csr_matrix((data, indices, indptr), shape=shape)
+
+
 def build_ybus(
     net: PFInput,
 ) -> tuple[csr_matrix, csr_matrix, csr_matrix]:
@@ -131,21 +156,11 @@ def build_ybus(
 
     f = net.from_idx
     t = net.to_idx
-    rng = np.arange(n_branch, dtype=np.int64)
 
     # Yf: (n_branch × n_bus). Row k имеет Yff[k] в столбце from_idx[k] и
     # Yft[k] в столбце to_idx[k].
-    yf = coo_matrix(
-        (np.concatenate([yff, yft]), (np.concatenate([rng, rng]), np.concatenate([f, t]))),
-        shape=(n_branch, n_bus),
-        dtype=np.complex128,
-    ).tocsr()
-
-    yt = coo_matrix(
-        (np.concatenate([ytf, ytt]), (np.concatenate([rng, rng]), np.concatenate([f, t]))),
-        shape=(n_branch, n_bus),
-        dtype=np.complex128,
-    ).tocsr()
+    yf = _branch_matrix(f, t, yff, yft, n_bus)
+    yt = _branch_matrix(f, t, ytf, ytt, n_bus)
 
     # Ybus = Cf^T · Yf + Ct^T · Yt + diag(Y_shunt).
     # Здесь компактнее напрямую через COO: для каждой ветви добавляем 4 элемента,
