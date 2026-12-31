@@ -15,6 +15,7 @@ authoritative version (`setuptools_scm`).
   when `linear_solver="lu"` is selected: the traversal order is identical, the
   voltages agree within rounding. Without numba, and with the default
   `linear_solver="scipy"`, the previous code runs unchanged.
+- `build_ybus` writes `Yf` and `Yt` directly in CSR form; the matrices are the same.
 
 ## v0.7.0 (2026-12-31)
 
