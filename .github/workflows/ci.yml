@@ -59,6 +59,21 @@ jobs:
           name: coverage-xml
           path: coverage.xml
 
+  test-numba:
+    name: Test (numba, Python 3.12)
+    runs-on: ubuntu-latest
+    # numba is an optional extra: the matrix above skips the compiled kernels of
+    # linear_solver="lu".
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # setuptools_scm needs full history + tags for the version
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[test,numba]"
+      - run: pytest tests/
+
   build:
     name: Build (sdist + wheel)
     runs-on: ubuntu-latest

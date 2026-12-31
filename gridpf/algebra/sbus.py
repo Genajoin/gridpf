@@ -180,7 +180,8 @@ def build_sbus(net: PFInput) -> np.ndarray:
     Returns:
         ``Sbus`` длиной ``n_bus``, dtype=complex128.
     """
-    return (net.bus_p_injection + 1j * net.bus_q_injection).astype(np.complex128)
+    result: np.ndarray = (net.bus_p_injection + 1j * net.bus_q_injection).astype(np.complex128)
+    return result
 
 
 def compute_sbus(

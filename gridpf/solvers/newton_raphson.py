@@ -25,6 +25,7 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.linalg import spsolve
 
 from gridpf.algebra.jacobian import build_jacobian
+from gridpf.algebra.newton_system import NewtonSystem, compiled_kernels
 from gridpf.algebra.sbus import compute_sbus, load_voltage_derivatives
 from gridpf.solvers._common import (
     SolverResult,
@@ -44,7 +45,7 @@ from gridpf.solvers.step_limits import (
 
 
 if TYPE_CHECKING:
-    from gridpf.contract.types import PFInput
+    from gridpf.contract.types import LinearSolver, PFInput
 
 
 NRResult = SolverResult
@@ -125,6 +126,7 @@ def newton_raphson(
     voltage_dependent_load: bool = False,
     step_limits: StepLimits | None = None,
     q_ctrl: InnerQLimits | None = None,
+    linear_solver: LinearSolver = "scipy",
 ) -> NRResult:
     """Прогнать Newton-Raphson до сходимости или ``max_iter``.
 
@@ -160,11 +162,17 @@ def newton_raphson(
             :meth:`~InnerQLimits.convergence_switch` gates convergence: a
             switch re-evaluates the residual with the new bus types instead
             of declaring convergence.
+        linear_solver: ``"scipy"`` or ``"lu"``, see
+            :class:`gridpf.contract.types.PFOptions`.
 
     Returns:
         ``NRResult`` с финальным напряжением, флагом сходимости, числом
         итераций и достигнутой нормой небаланса.
     """
+    if linear_solver not in ("scipy", "lu"):
+        raise ValueError(f"linear_solver must be 'scipy' or 'lu', got {linear_solver!r}")
+    kernels = compiled_kernels() if linear_solver == "lu" else None
+    system = None if kernels is None else NewtonSystem(Ybus, kernels)
     if max_iter < 0:
         raise ValueError(f"max_iter должен быть ≥ 0, получено {max_iter}")
     _ = ref  # slack учитывается через отсутствие в pv/pq; формальный параметр API.
@@ -212,9 +220,11 @@ def newton_raphson(
             dS_load_dVm: np.ndarray | None = (dP_load + 1j * dQ_load).astype(np.complex128)
         else:
             dS_load_dVm = None
-        J = build_jacobian(Ybus, V, pv, pq, dS_load_dVm=dS_load_dVm)
         try:
-            dx = spsolve(J, -f_vec)
+            dx = None if system is None else system.solve(V, pv, pq, dS_load_dVm, -f_vec)
+            if dx is None:
+                J = build_jacobian(Ybus, V, pv, pq, dS_load_dVm=dS_load_dVm)
+                dx = spsolve(J, -f_vec)
         except RuntimeError:
             # SuperLU на точно-сингулярной матрице может БРОСИТЬ RuntimeError
             # («failed to factorize matrix») вместо NaN-вектора с warning —
