@@ -166,6 +166,7 @@ def _run_gs(
             tol=tol,
             min_x=options.gs_min_x,
             voltage_dependent_load=use_load,
+            compiled=options.linear_solver == "lu",
         )
     return gauss_seidel(
         Ybus,
