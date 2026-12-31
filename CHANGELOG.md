@@ -18,6 +18,14 @@ authoritative version (`setuptools_scm`).
   with a warning). A system it cannot solve accurately, such as an island without
   a slack bus, is solved by scipy as before. The default `"scipy"` is unchanged
   bit for bit; with `"lu"` the voltages agree within rounding.
+- `PFOptions.dead_islands="drop"` (#12): buses without a path to any slack bus
+  are switched off before the run instead of making the equations singular. The
+  new `PFResult.bus_on` tells which buses were in (contract 2.2.0); `V` and the
+  flows of the others are zero. Areas with a slack bus of their own are solved as
+  before. The default `"solve"` is unchanged.
+- `gridpf.algebra.newton_system.factorize_all_buses`: the same LU over the
+  angles and moduli of all buses, for solving many states (branch outages) by
+  low-rank corrections of one factorized matrix.
 
 ## v0.6.1 (2026-10-17)
 

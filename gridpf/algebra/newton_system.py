@@ -10,6 +10,9 @@ checked by its backward error and refined, and a system with a vanishing pivot
 or an unacceptable error is left to the caller, which solves it with scipy as
 without this module. Such a system is typically singular (an island without a
 slack bus).
+
+:func:`factorize_all_buses` gives the same LU for solving many states, such as
+branch outages, by low-rank corrections of one factorized matrix.
 """
 
 from __future__ import annotations
@@ -105,6 +108,7 @@ class Analysis:
 
     y_ptr: np.ndarray
     y_col: np.ndarray
+    bus_order: np.ndarray
     pv: np.ndarray
     pq: np.ndarray
     at_va: np.ndarray
@@ -122,16 +126,22 @@ class Analysis:
     l_row: np.ndarray
 
     def is_for(self, Ybus: csr_matrix, pv: np.ndarray, pq: np.ndarray) -> bool:
-        return (
-            np.array_equal(self.pv, pv)
-            and np.array_equal(self.pq, pq)
-            and np.array_equal(self.y_ptr, Ybus.indptr)
-            and np.array_equal(self.y_col, Ybus.indices)
-        )
+        return np.array_equal(self.pv, pv) and np.array_equal(self.pq, pq) and self.is_of(Ybus)
+
+    def is_of(self, Ybus: csr_matrix) -> bool:
+        return np.array_equal(self.y_ptr, Ybus.indptr) and np.array_equal(self.y_col, Ybus.indices)
 
 
-def analyse(Ybus: csr_matrix, pv: np.ndarray, pq: np.ndarray, kernels: NewtonKernels) -> Analysis:
+def analyse(
+    Ybus: csr_matrix,
+    pv: np.ndarray,
+    pq: np.ndarray,
+    kernels: NewtonKernels,
+    bus_order: np.ndarray | None = None,
+) -> Analysis:
     """Symbolic part of the Newton system.
+
+    ``bus_order`` is :func:`_minimum_degree` of this Ybus when already known.
 
     Raises:
         RuntimeError: SuperLU could not order the network.
@@ -156,11 +166,9 @@ def analyse(Ybus: csr_matrix, pv: np.ndarray, pq: np.ndarray, kernels: NewtonKer
     kernels.jacobian_pattern(n_bus, y_ptr, y_col, at_va, at_vm, ptr, col)
 
     # Both unknowns of a bus go next to each other, in the order of the buses.
-    order = np.concatenate([pv, pq]).astype(np.int64)
-    position = _minimum_degree(y_ptr, y_col, order)
-    bus = np.empty(n_va, dtype=np.int64)
-    bus[position] = order
-    unknown = np.column_stack([at_va[bus], at_vm[bus]]).ravel()
+    if bus_order is None:
+        bus_order = _minimum_degree(y_ptr, y_col)
+    unknown = np.column_stack([at_va[bus_order], at_vm[bus_order]]).ravel()
     unknown = unknown[unknown >= 0]
     perm_inv = np.empty(n, dtype=np.int64)
     perm_inv[unknown] = np.arange(n)
@@ -179,6 +187,7 @@ def analyse(Ybus: csr_matrix, pv: np.ndarray, pq: np.ndarray, kernels: NewtonKer
     return Analysis(
         y_ptr=y_ptr,
         y_col=y_col,
+        bus_order=bus_order,
         pv=pv.copy(),
         pq=pq.copy(),
         at_va=at_va,
@@ -197,19 +206,18 @@ def analyse(Ybus: csr_matrix, pv: np.ndarray, pq: np.ndarray, kernels: NewtonKer
     )
 
 
-def _minimum_degree(y_ptr: np.ndarray, y_col: np.ndarray, buses: np.ndarray) -> np.ndarray:
-    """Position of every bus of ``buses`` in a minimum-degree ordering of the network.
+def _minimum_degree(y_ptr: np.ndarray, y_col: np.ndarray) -> np.ndarray:
+    """The buses in a minimum-degree elimination order of the network.
 
-    SuperLU orders by the pattern alone, but only as part of a factorization: it
-    gets a diagonally dominant matrix with this pattern.
+    It covers all buses, so it holds for any bus types: the ones that are not
+    unknowns are just skipped. SuperLU orders by the pattern alone, but only as
+    part of a factorization: it gets a diagonally dominant matrix with this
+    pattern.
     """
-    n = buses.size
-    at = np.full(y_ptr.size - 1, -1, dtype=np.int64)
-    at[buses] = np.arange(n)
-    row = at[np.repeat(np.arange(y_ptr.size - 1), np.diff(y_ptr))]
-    col = at[y_col]
-    keep = (row >= 0) & (col >= 0) & (row != col)
-    r, c = row[keep], col[keep]
+    n = y_ptr.size - 1
+    row = np.repeat(np.arange(n, dtype=np.int64), np.diff(y_ptr))
+    off = row != y_col
+    r, c = row[off], y_col[off]
     degree = np.bincount(r, minlength=n) + np.bincount(c, minlength=n)
     diag = np.arange(n, dtype=np.int64)
     pattern = csc_matrix(
@@ -225,8 +233,9 @@ def _minimum_degree(y_ptr: np.ndarray, y_col: np.ndarray, buses: np.ndarray) -> 
         diag_pivot_thresh=0.0,
         options={"SymmetricMode": True},
     )
-    position: np.ndarray = lu.perm_c.astype(np.int64)
-    return position
+    order = np.empty(n, dtype=np.int64)
+    order[lu.perm_c] = diag
+    return order
 
 
 _recent: tuple[Analysis, ...] = ()
@@ -239,9 +248,146 @@ def _analysis_for(
     for known in _recent:
         if known.is_for(Ybus, pv, pq):
             return known
-    analysis = analyse(Ybus, pv, pq, kernels)
+    # Bus types change within a run (Q limits), the order of the network does not.
+    order = next((known.bus_order for known in _recent if known.is_of(Ybus)), None)
+    analysis = analyse(Ybus, pv, pq, kernels, order)
     _recent = (analysis, *_recent[: CACHED_ANALYSES - 1])
     return analysis
+
+
+class Factors:
+    """LU of one matrix on the pattern of an :class:`Analysis`."""
+
+    def __init__(self, analysis: Analysis, values: np.ndarray, kernels: NewtonKernels) -> None:
+        """
+        Raises:
+            ZeroDivisionError: a vanishing pivot.
+        """
+        an = self._analysis = analysis
+        self._values = values
+        self._kernels = kernels
+        self.n = an.ptr.size - 1
+        self._low = np.empty(an.l_row.size)
+        self._up = np.empty(an.l_row.size)
+        failed = kernels.factorize(
+            self.n,
+            an.a_ptr,
+            an.a_row,
+            an.a_src,
+            an.b_ptr,
+            an.b_col,
+            an.b_src,
+            values,
+            an.l_ptr,
+            an.l_row,
+            self._low,
+            self._up,
+            PIVOT_TOL,
+        )
+        if failed:
+            raise ZeroDivisionError(f"vanishing pivot {failed} of {self.n}")
+
+    def solve(self, b: np.ndarray) -> np.ndarray:
+        """``A · x = b``; ``b`` is a vector or a matrix of columns."""
+        b = np.asarray(b, dtype=np.float64)
+        if b.shape[0] != self.n:
+            raise ValueError(f"b has {b.shape[0]} rows, the matrix has {self.n}")
+        if b.ndim == 2:
+            out = np.empty(b.shape, order="F")
+            for k in range(b.shape[1]):
+                out[:, k] = self.solve(b[:, k])
+            return out
+        an = self._analysis
+        x = np.empty(self.n)
+        rhs = np.ascontiguousarray(b)
+        self._kernels.solve(self.n, an.l_ptr, an.l_row, self._low, self._up, an.perm_inv, rhs, x)
+        return x
+
+    def refined(self, b: np.ndarray) -> tuple[np.ndarray, float]:
+        """:meth:`solve` with refinement, and the backward error of the solution."""
+        x = self.solve(b)
+        r, error = self._residual(x, b)
+        for _ in range(MAX_REFINEMENTS):
+            if not REFINE_ABOVE < error < np.inf:
+                break
+            better = x + self.solve(r)
+            r_new, error_new = self._residual(better, b)
+            if not error_new < error:
+                break
+            x, r, error = better, r_new, error_new
+        return x, error
+
+    def _residual(self, x: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, float]:
+        an = self._analysis
+        r = np.empty(self.n)
+        return r, self._kernels.residual(self.n, an.ptr, an.col, self._values, x, b, r)
+
+
+def factorize_all_buses(
+    Ybus: csr_matrix,
+    V: np.ndarray,
+    fixed_va: np.ndarray,
+    fixed_vm: np.ndarray,
+    dS_load_dVm: np.ndarray | None = None,
+    *,
+    kernels: NewtonKernels | None = None,
+) -> Factors | None:
+    """Factors of the Jacobian over the angles and moduli of all buses.
+
+    For solving many states around one base state: the unknowns are ``(δ, |V|)``
+    of every bus, the rows its P and Q equations. A bus of the mask ``fixed_va``
+    has ``Δδ = b`` in place of the P equation, one of ``fixed_vm`` has
+    ``Δ|V| = b`` in place of the Q equation, so the type of a bus is a change of
+    one row.
+
+    Returns:
+        ``None`` without numba or when the matrix needs a pivoting solver: use
+        scipy then. The accuracy is checked here once, not in every
+        :meth:`Factors.solve`.
+    """
+    if kernels is None:
+        kernels = compiled_kernels()
+    if kernels is None or not np.all(np.abs(V) > 0.0):
+        return None
+    n = Ybus.shape[0]
+    try:
+        an = _analysis_for(Ybus, np.empty(0, dtype=np.int64), np.arange(n), kernels)
+        values = _values(an, Ybus.data, V, dS_load_dVm, kernels)
+        for row in np.flatnonzero(np.concatenate([fixed_va, fixed_vm])):
+            at = slice(an.ptr[row], an.ptr[row + 1])
+            values[at] = an.col[at] == row
+        factors = Factors(an, values, kernels)
+    except (RuntimeError, ZeroDivisionError) as exc:
+        logger.debug("jacobian of all buses: %s", exc)
+        return None
+    b = np.where(np.arange(2 * n) % 2 == 0, 1.0, -1.0)
+    _, error = factors._residual(factors.solve(b), b)
+    return factors if error <= ACCEPT_BELOW else None
+
+
+def _values(
+    an: Analysis,
+    y_val: np.ndarray,
+    V: np.ndarray,
+    dS_load_dVm: np.ndarray | None,
+    kernels: NewtonKernels,
+) -> np.ndarray:
+    n_bus = an.at_va.size
+    load = np.zeros(n_bus, dtype=np.complex128) if dS_load_dVm is None else dS_load_dVm
+    values = np.empty(an.col.size)
+    kernels.jacobian_values(
+        n_bus,
+        an.y_ptr,
+        an.y_col,
+        np.asarray(y_val, dtype=np.complex128),
+        np.asarray(V, dtype=np.complex128),
+        np.asarray(load, dtype=np.complex128),
+        an.at_va,
+        an.at_vm,
+        an.ptr,
+        values,
+    )
+    return values
 
 
 class NewtonSystem:
@@ -249,16 +395,19 @@ class NewtonSystem:
 
     def __init__(self, Ybus: csr_matrix, kernels: NewtonKernels) -> None:
         self._ybus = Ybus
-        self._y_val = np.asarray(Ybus.data, dtype=np.complex128)
+        self._y_val = Ybus.data
         self._kernels = kernels
         self._pv: np.ndarray | None = None
         self._pq: np.ndarray | None = None
         self._analysis: Analysis | None = None
-        self._no_load = np.zeros(Ybus.shape[0], dtype=np.complex128)
 
     def _prepare(self, pv: np.ndarray, pq: np.ndarray) -> Analysis | None:
         """Analysis for the bus types; ``None`` once they turned out unsuitable."""
-        if self._pv is None or not (np.array_equal(self._pv, pv) and np.array_equal(self._pq, pq)):
+        if (
+            self._pv is None
+            or self._pq is None
+            or not (np.array_equal(self._pv, pv) and np.array_equal(self._pq, pq))
+        ):
             self._pv, self._pq = pv.copy(), pq.copy()
             try:
                 self._analysis = _analysis_for(self._ybus, pv, pq, self._kernels)
@@ -288,58 +437,15 @@ class NewtonSystem:
             return None
         if not np.all(np.abs(V) > 0.0):  # also False for NaN: no derivatives by |V|
             return None
-        k = self._kernels
-        n = b.size
-        values = np.empty(an.col.size)
-        load = self._no_load if dS_load_dVm is None else dS_load_dVm
-        k.jacobian_values(
-            an.at_va.size,
-            an.y_ptr,
-            an.y_col,
-            self._y_val,
-            V,
-            load,
-            an.at_va,
-            an.at_vm,
-            an.ptr,
-            values,
-        )
-        low = np.empty(an.l_row.size)
-        up = np.empty(an.l_row.size)
-        failed = k.factorize(
-            n,
-            an.a_ptr,
-            an.a_row,
-            an.a_src,
-            an.b_ptr,
-            an.b_col,
-            an.b_src,
-            values,
-            an.l_ptr,
-            an.l_row,
-            low,
-            up,
-            PIVOT_TOL,
-        )
-        if failed:
-            logger.debug("newton system: vanishing pivot %d of %d, scipy is used", failed, n)
+        try:
+            factors = Factors(
+                an, _values(an, self._y_val, V, dS_load_dVm, self._kernels), self._kernels
+            )
+            x, error = factors.refined(b)
+        except ZeroDivisionError as exc:
+            logger.debug("newton system: %s, scipy is used", exc)
             self._analysis = None
             return None
-        x = np.empty(n)
-        k.solve(n, an.l_ptr, an.l_row, low, up, an.perm_inv, b, x)
-        r = np.empty(n)
-        error = k.residual(n, an.ptr, an.col, values, x, b, r)
-        for _ in range(MAX_REFINEMENTS):
-            if not REFINE_ABOVE < error < np.inf:
-                break
-            step = np.empty(n)
-            k.solve(n, an.l_ptr, an.l_row, low, up, an.perm_inv, r, step)
-            refined = x + step
-            r_new = np.empty(n)
-            error_new = k.residual(n, an.ptr, an.col, values, refined, b, r_new)
-            if not error_new < error:
-                break
-            x, r, error = refined, r_new, error_new
         if not error <= ACCEPT_BELOW:
             logger.debug("newton system: backward error %.1e, scipy is used", error)
             self._analysis = None

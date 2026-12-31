@@ -19,12 +19,11 @@ from dataclasses import replace as _dc_replace
 from typing import TYPE_CHECKING, get_args
 
 import numpy as np
-from scipy.sparse import coo_matrix
-from scipy.sparse.csgraph import connected_components
 
+from gridpf._islands import live_buses, with_dead, without_dead
 from gridpf.algebra.sbus import build_sbus, classify_buses, compute_sbus, q_load_at
 from gridpf.algebra.ybus import build_ybus
-from gridpf.contract.types import BASE_MVA, Method, PFInput, PFOptions, PFResult
+from gridpf.contract.types import BASE_MVA, DeadIslands, Method, PFInput, PFOptions, PFResult
 from gridpf.solvers._common import mismatch, residual_norm, residual_vector, resolve_use_load
 from gridpf.solvers.dc_pf import dc_powerflow
 from gridpf.solvers.gauss_seidel import gauss_seidel
@@ -51,22 +50,6 @@ _Q_VIOLATION_EPS = 1e-6
 # Final mismatch above this norm reads as a diverged (collapsing) voltage
 # solution rather than a mere max-iterations stall.
 _VOLTAGE_COLLAPSE_MISMATCH = 1e3
-
-
-def _has_orphan_component(net: PFInput) -> bool:
-    """Есть ли связная компонента без slack-узла среди активных узлов?"""
-    n = net.n_bus
-    # Build the undirected adjacency over from_idx/to_idx branches as a sparse
-    # graph and label every bus with its connected component. With no edges each
-    # bus is its own component, which the labelling handles naturally.
-    adjacency = coo_matrix(
-        (np.ones(net.n_branch, dtype=np.int8), (net.from_idx, net.to_idx)),
-        shape=(n, n),
-    )
-    _, labels = connected_components(adjacency, directed=False)
-    slack_labels = set(labels[net.bus_type == 2].tolist())
-    # Orphaned iff at least one bus lives in a component that holds no slack bus.
-    return bool(np.any(~np.isin(labels, list(slack_labels))))
 
 
 def _flat_start(net: PFInput) -> np.ndarray:
@@ -636,7 +619,7 @@ def _classify_failure(
     """Map a non-converged final state to a short ``failure_reason`` code."""
     if implausible_v_nodes:
         return "implausible_voltage"
-    if _has_orphan_component(net):
+    if not live_buses(net).all():
         return "no_slack_component"
     if not np.isfinite(mismatch):
         return "singular_jacobian"
@@ -679,6 +662,18 @@ def run_powerflow(
     if method not in allowed_methods:
         allowed = ", ".join(repr(m) for m in allowed_methods)
         raise ValueError(f"Неизвестный method={method!r}; ожидался один из: {allowed}.")
+
+    if options.dead_islands not in get_args(DeadIslands):
+        raise ValueError(
+            f"dead_islands must be one of {get_args(DeadIslands)}, got {options.dead_islands!r}"
+        )
+    if options.dead_islands == "drop":
+        live = live_buses(net)
+        # Without any slack bus there is nothing to solve: the usual error below.
+        if live.any() and not live.all():
+            sub, branch_on = without_dead(net, live)
+            sub_v = None if init_v is None else np.asarray(init_v)[live]
+            return with_dead(run_powerflow(sub, options, init_v=sub_v), net, live, branch_on)
 
     Ybus, Yf, Yt = build_ybus(net)
     Sbus = build_sbus(net)

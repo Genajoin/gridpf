@@ -149,6 +149,55 @@ def test_unsuitable_systems_are_left_to_scipy(build_net, kernels) -> None:
     assert system.solve(np.ones(10, dtype=complex), pv, pq, None, b) is not None
 
 
+@kernel_sets
+def test_order_is_kept_when_only_the_bus_types_change(
+    build_net, kernels, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    Ybus, pv, pq = _system(_meshed_net(build_net, 30))
+    calls: list[int] = []
+    real = ns._minimum_degree
+    monkeypatch.setattr(ns, "_minimum_degree", lambda *a: calls.append(1) or real(*a))
+    system = ns.NewtonSystem(Ybus, kernels)
+    system.solve(_voltage(30, 1), pv, pq, None, np.ones(pv.size + 2 * pq.size))
+    pq_more = np.sort(np.append(pq, pv[0]))
+    b = np.ones(pv.size + 2 * pq.size + 1)
+    x = system.solve(_voltage(30, 1), pv[1:], pq_more, None, b)
+    assert len(calls) == 1
+    # The solution does not depend on what was solved before.
+    monkeypatch.setattr(ns, "_recent", ())
+    fresh = ns.NewtonSystem(Ybus, kernels).solve(_voltage(30, 1), pv[1:], pq_more, None, b)
+    assert x is not None and np.array_equal(x, fresh)
+
+
+@kernel_sets
+def test_factors_of_all_buses(build_net, kernels) -> None:
+    n = 40
+    net = _meshed_net(build_net, n)
+    Ybus, _, _ = _system(net)
+    V, load = _voltage(n, 1), _voltage(n, 2)
+    fixed_va, fixed_vm = net.bus_type == 2, net.bus_type != 0
+    factors = ns.factorize_all_buses(Ybus, V, fixed_va, fixed_vm, load, kernels=kernels)
+    assert factors is not None
+    everyone = np.arange(n)
+    J = build_jacobian(Ybus, V, everyone[:0], everyone, dS_load_dVm=load).toarray()
+    fixed = np.concatenate([fixed_va, fixed_vm])
+    J[fixed] = np.eye(2 * n)[fixed]
+    b = np.random.default_rng(3).standard_normal((2 * n, 3))
+    np.testing.assert_allclose(J @ factors.solve(b), b, atol=1e-9)
+    np.testing.assert_array_equal(factors.solve(b)[:, 1], factors.solve(b[:, 1]))
+    with pytest.raises(ValueError, match="rows"):
+        factors.solve(np.ones(n))
+
+
+@kernel_sets
+def test_factors_of_all_buses_refuse_a_dead_island(build_net, kernels) -> None:
+    net = build_net([2, 0, 0, 0], [(0, 1, 0.0, 0.1), (2, 3, 0.0, 0.1)], [0.0] * 4, [0.0] * 4)
+    Ybus, _, _ = _system(net)
+    slack = net.bus_type == 2
+    flat = np.ones(4, dtype=complex)
+    assert ns.factorize_all_buses(Ybus, flat, slack, slack, kernels=kernels) is None
+
+
 @needs_numba
 @pytest.mark.parametrize("seed", [0, 1, 2])
 def test_solve_agrees_with_scipy(build_net, seed: int, monkeypatch: pytest.MonkeyPatch) -> None:

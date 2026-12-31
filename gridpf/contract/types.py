@@ -35,6 +35,7 @@ Method = Literal["gs+nr", "nr", "gs"]
 QLimMode = Literal["outer", "inner"]
 GSMode = Literal["classic", "ordered"]
 LinearSolver = Literal["scipy", "lu"]
+DeadIslands = Literal["solve", "drop"]
 
 
 @dataclass
@@ -272,6 +273,12 @@ class PFOptions:
             ``numba`` extra; without it scipy is used with a warning). The
             iterates agree within rounding, not bit for bit; a system it cannot
             solve accurately goes to scipy (:mod:`gridpf.algebra.newton_system`).
+        dead_islands: buses without a path to any slack bus. ``"solve"`` (default)
+            — kept in the equations, which are singular then: the run normally
+            fails with ``no_slack_component``. ``"drop"`` — switched off before
+            the run together with their load and generation, see
+            :attr:`PFResult.bus_on`. Areas with a slack bus of their own are
+            solved in both modes.
 
         All ``step_*`` limits default to ``None`` (bit-for-bit with the
         unlimited step); see :mod:`gridpf.solvers.step_limits`.
@@ -305,6 +312,7 @@ class PFOptions:
     gs_guard: bool = False
     init_v_max_mismatch: float | None = None
     linear_solver: LinearSolver = "scipy"
+    dead_islands: DeadIslands = "solve"
 
 
 @dataclass
@@ -351,6 +359,11 @@ class PFResult:
     voltage_dependent_load_active: bool = False
     """Был ли расчёт выполнен с учётом СХН (``use_load_voltage_dependency=True`` +
     в сети присутствуют узлы с нетривиальной полиномиальной характеристикой)."""
+
+    bus_on: np.ndarray | None = None
+    """``(n_bus,)`` bool — buses in the run when ``dead_islands="drop"`` switched some
+    off: ``V`` of the others and the flows of their branches are zero. ``None`` —
+    all buses are in. Since contract 2.2.0."""
 
     @property
     def branch_loss_p(self) -> np.ndarray:
