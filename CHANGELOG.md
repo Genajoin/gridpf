@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are cut from Conventional Commits via `cz bump`; the git tag is the
 authoritative version (`setuptools_scm`).
 
+## v0.7.1 (2026-12-31)
+
+### Perf
+
+- The ordered Gauss-Seidel warm start (`gs_mode="ordered"`) runs in numba kernels
+  when `linear_solver="lu"` is selected: the traversal order is identical, the
+  voltages agree within rounding. Without numba, and with the default
+  `linear_solver="scipy"`, the previous code runs unchanged.
+
 ## v0.7.0 (2026-12-31)
 
 ### Feat

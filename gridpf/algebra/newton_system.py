@@ -28,6 +28,7 @@ from scipy.sparse import csc_matrix, csr_matrix
 from scipy.sparse.linalg import splu
 
 from gridpf.algebra import _newton_kernels as _plain
+from gridpf.algebra._jit import jit_kernels
 
 
 logger = logging.getLogger(__name__)
@@ -89,17 +90,8 @@ def compiled_kernels() -> NewtonKernels | None:
 
 
 def _compile() -> NewtonKernels | None:
-    try:
-        from numba import njit
-    except Exception as exc:  # ImportError (no numba) or a numba-side failure
-        logger.warning("linear_solver='lu' needs numba, scipy is used: %s", exc)
-        return None
-    plain = python_kernels()
-    try:
-        jit = njit(cache=True)
-        return NewtonKernels(**{k: jit(getattr(plain, k)) for k in _KERNEL_NAMES})
-    except RuntimeError:  # no writable cache location: compile per process
-        return NewtonKernels(**{k: njit(getattr(plain, k)) for k in _KERNEL_NAMES})
+    compiled = jit_kernels({k: getattr(_plain, f"_{k}") for k in _KERNEL_NAMES})
+    return None if compiled is None else NewtonKernels(**compiled)
 
 
 @dataclass(frozen=True, eq=False)

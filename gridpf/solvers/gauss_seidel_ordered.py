@@ -29,19 +29,27 @@ iteration, robust on networks with very small series impedances (breakers):
   update resets the bus to ``1∠0``.
 
 There is no convergence criterion: exactly ``passes`` passes are made.
+
+With ``compiled=True`` (``PFOptions.linear_solver="lu"``) the order and the passes
+run in numba kernels: the same order and the same formulas, the voltages agree
+within rounding. Without numba the plain code below is used.
 """
 
 from __future__ import annotations
 
 import heapq
+import threading
+from collections.abc import Callable
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from scipy.sparse import csr_matrix
 
+from gridpf.algebra._jit import jit_kernels
 from gridpf.algebra.sbus import compute_sbus
 from gridpf.algebra.ybus import build_ybus
+from gridpf.solvers import _gauss_seidel_kernels as _plain
 from gridpf.solvers._common import (
     SolverResult,
     mismatch,
@@ -57,6 +65,21 @@ if TYPE_CHECKING:
 
 # Ohm per (kV · unit of min_x) of the substitute reactance x_eq = 55·min_x·U.
 _GS_SHORT_X_OHM_PER_KV = 55.0
+
+
+_compiled: dict[str, Callable[..., Any]] | None = None
+_compiled_ready = False
+_compile_lock = threading.Lock()
+
+
+def _kernels() -> dict[str, Callable[..., Any]] | None:
+    """The kernels compiled with numba, once per process; ``None`` without numba."""
+    global _compiled, _compiled_ready
+    with _compile_lock:
+        if not _compiled_ready:
+            _compiled = jit_kernels({"traversal": _plain._traversal, "gs_pass": _plain._gs_pass})
+            _compiled_ready = True
+        return _compiled
 
 
 def _gs_ybus(net: PFInput, Ybus: csr_matrix, min_x: float) -> csr_matrix:
@@ -79,12 +102,22 @@ def _gs_ybus(net: PFInput, Ybus: csr_matrix, min_x: float) -> csr_matrix:
     return build_ybus(shorted)[0]
 
 
-def traversal_order(net: PFInput, ref: np.ndarray) -> np.ndarray:
-    """Non-slack buses reachable from a slack, by increasing referred ``|z|``."""
+def traversal_order(
+    net: PFInput, ref: np.ndarray, kernel: Callable[..., Any] | None = None
+) -> np.ndarray:
+    """Non-slack buses reachable from a slack, by increasing referred ``|z|``.
+
+    ``kernel`` — ``_gauss_seidel_kernels._traversal`` (compiled) to use instead of
+    the code below.
+    """
     n = net.n_bus
     z = np.abs(np.asarray(net.branch_r) + 1j * np.asarray(net.branch_x))
     t = np.abs(np.asarray(net.tap_ratio, dtype=np.float64))
     xfmr = (t != 1.0) | (np.asarray(net.phase_shift) != 0.0)
+    if kernel is not None:
+        f_idx, t_idx, ref = (np.asarray(a, dtype=np.int64) for a in (net.from_idx, net.to_idx, ref))
+        order_k: np.ndarray = kernel(n, f_idx, t_idx, z, t, xfmr, ref)
+        return order_k
     adj: list[list[tuple[int, int, bool]]] = [[] for _ in range(n)]
     for b, (f, to) in enumerate(zip(net.from_idx.tolist(), net.to_idx.tolist(), strict=True)):
         adj[f].append((to, b, True))
@@ -137,6 +170,7 @@ def gauss_seidel_ordered(
     tol: float,
     min_x: float = 4e-6,
     voltage_dependent_load: bool = False,
+    compiled: bool = False,
 ) -> SolverResult:
     """Run ``passes`` ordered Gauss-Seidel passes from ``V0``.
 
@@ -152,12 +186,14 @@ def gauss_seidel_ordered(
         min_x: scale of the reactance shorting series-capacitive branches,
             ``x_eq = 55·min_x·U_from[kV]`` Ω.
         voltage_dependent_load: whether the load model depends on ``|V|``.
+        compiled: run in numba kernels when numba is installed.
     """
     if passes < 0:
         raise ValueError(f"passes must be >= 0, got {passes}")
     use_load = resolve_use_load(net, voltage_dependent_load)
     V = V0.astype(np.complex128, copy=True)
-    order = traversal_order(net, ref)
+    kernels = _kernels() if compiled else None
+    order = traversal_order(net, ref, None if kernels is None else kernels["traversal"])
     is_pv = np.zeros(V.size, dtype=bool)
     is_pv[pv] = True
     v_set = np.abs(V0)
@@ -173,6 +209,8 @@ def gauss_seidel_ordered(
     y_data, y_idx, y_indptr = Y_gs.data, Y_gs.indices, Y_gs.indptr
     diag_y = np.asarray(Y_gs.diagonal())
 
+    if kernels is not None:
+        y_ptr, y_col = y_indptr.astype(np.int64), y_idx.astype(np.int64)
     for _pass in range(passes):
         s_inj = compute_sbus(net, V, voltage_dependent=True) if use_load else Sbus
         if split:
@@ -183,6 +221,15 @@ def gauss_seidel_ordered(
                 s_load = np.asarray(net.bus_p_load) + 1j * np.asarray(net.bus_q_load)
             as_y = (s_load.real > 0.0) & (s_load.imag > 0.0)
             vm2 = np.abs(V) ** 2
+        if kernels is not None:
+            y_load = np.zeros(V.size, dtype=np.complex128)
+            inj = np.asarray(s_inj, dtype=np.complex128)
+            if split:
+                assert s_gen is not None
+                np.divide(np.conj(s_load), vm2, out=y_load, where=as_y & (vm2 > 0.0))
+                inj = np.where(as_y, s_gen, inj)
+            kernels["gs_pass"](order, y_ptr, y_col, y_data, diag_y, inj, y_load, is_pv, v_set, V)
+            continue
         for k in order.tolist():
             s_k, e_k = y_indptr[k], y_indptr[k + 1]
             row_dot_v = complex(np.dot(y_data[s_k:e_k], V[y_idx[s_k:e_k]]))

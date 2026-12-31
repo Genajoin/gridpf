@@ -12,6 +12,8 @@ from gridpf import PFInput, PFOptions, solve
 from gridpf._engine import _Classification, _gs_made_worse
 from gridpf.algebra.sbus import build_sbus, classify_buses, compute_sbus
 from gridpf.algebra.ybus import build_ybus
+from gridpf.solvers import _gauss_seidel_kernels
+from gridpf.solvers import gauss_seidel_ordered as gso
 from gridpf.solvers._common import SolverResult
 from gridpf.solvers.gauss_seidel_ordered import gauss_seidel_ordered, traversal_order
 
@@ -104,6 +106,73 @@ class TestSolver:
             gauss_seidel_ordered(
                 ybus, build_sbus(net), np.ones(5, complex), ref, pv, pq, net=net, passes=-1, tol=1.0
             )
+
+
+class TestKernels:
+    """The kernels against the plain code: same order, voltages within rounding."""
+
+    @staticmethod
+    def _random_net(build_net: Callable[..., PFInput], seed: int) -> PFInput:
+        rng = np.random.default_rng(seed)
+        n = 40
+        edges = [(int(rng.integers(0, k)), k) for k in range(1, n - 1)]  # the last bus is an island
+        edges += [(int(a), int(b)) for a, b in rng.integers(0, n - 1, (25, 2)) if a != b]
+        # Repeated impedances give equal distances: the order of ties matters too.
+        x = rng.choice([1e-4, 0.05, 0.1, -0.01], len(edges))
+        bus_type = rng.choice([0, 0, 0, 1], n)
+        bus_type[[0, 7]] = 2
+        net = build_net(
+            bus_type=bus_type.tolist(),
+            edges=[(f, t, 0.01, float(xb)) for (f, t), xb in zip(edges, x, strict=True)],
+            p_inj=rng.uniform(-0.05, 0.02, n).tolist(),
+            q_inj=rng.uniform(-0.03, 0.01, n).tolist(),
+            bus_v_set=np.where(bus_type > 0, 1.01, np.nan).tolist(),
+            bus_va_set=np.where(bus_type == 2, 0.0, np.nan).tolist(),
+            schn={"bus_q_b2": rng.choice([0.0, 1.0], n).tolist()},
+        )
+        return replace(net, tap_ratio=rng.choice([1.0, 1.0, 0.5, 1.1], len(edges)))
+
+    @pytest.mark.parametrize("seed", range(5))
+    @pytest.mark.parametrize("with_load", [False, True])
+    def test_match_the_plain_code(
+        self, build_net: Callable[..., PFInput], seed: int, with_load: bool
+    ) -> None:
+        pytest.importorskip("numba")
+        net = self._random_net(build_net, seed)
+        ref, pv, pq = classify_buses(net.bus_type)
+        kernel = _gauss_seidel_kernels._traversal
+        np.testing.assert_array_equal(traversal_order(net, ref, kernel), traversal_order(net, ref))
+        ybus, _, _ = build_ybus(net)
+        V0 = np.ones(net.n_bus, dtype=np.complex128)
+        V0[5] = 0.0  # a zero voltage resets the bus, it does not raise
+        plain, fast = (
+            gauss_seidel_ordered(
+                ybus,
+                build_sbus(net),
+                V0,
+                ref,
+                pv,
+                pq,
+                net=net,
+                passes=4,
+                tol=1e-6,
+                voltage_dependent_load=with_load,
+                compiled=compiled,
+            )
+            for compiled in (False, True)
+        )
+        assert np.isfinite(plain.V).all()
+        np.testing.assert_allclose(fast.V, plain.V, rtol=1e-9)
+
+    def test_without_numba_the_plain_code_runs(
+        self, build_net: Callable[..., PFInput], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(gso, "_compiled", None)
+        monkeypatch.setattr(gso, "_compiled_ready", True)
+        net = _net(build_net)
+        a = solve(net, PFOptions(method="gs", gs_mode="ordered", max_iter_gs=4))
+        b = solve(net, PFOptions(method="gs", gs_mode="ordered", max_iter_gs=4, linear_solver="lu"))
+        np.testing.assert_array_equal(a.V, b.V)
 
 
 class TestGuards:

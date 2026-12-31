@@ -273,6 +273,7 @@ class PFOptions:
             ``numba`` extra; without it scipy is used with a warning). The
             iterates agree within rounding, not bit for bit; a system it cannot
             solve accurately goes to scipy (:mod:`gridpf.algebra.newton_system`).
+            ``"lu"`` also compiles the ``gs_mode="ordered"`` warm start.
         dead_islands: buses without a path to any slack bus. ``"solve"`` (default)
             — kept in the equations, which are singular then: the run normally
             fails with ``no_slack_component``. ``"drop"`` — switched off before
